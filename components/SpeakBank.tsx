@@ -44,6 +44,7 @@ function useSpeechRecognition() {
   const [transcript, setTranscript] = useState("");
   const recRef = useRef<SpeechRecognition | null>(null);
   const partsRef = useRef<string[]>([]);
+  const stoppingRef = useRef(false);
 
   const start = useCallback((onError?: (msg: string) => void) => {
     const SR = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
@@ -51,24 +52,41 @@ function useSpeechRecognition() {
     const rec = new SR() as SpeechRecognition;
     rec.lang = "en-US"; rec.continuous = true; rec.interimResults = false;
     partsRef.current = [];
+    stoppingRef.current = false;
     rec.onresult = (e: SpeechRecognitionEvent) => {
       for (let i = e.resultIndex; i < e.results.length; i++) {
         if (e.results[i].isFinal) partsRef.current.push(e.results[i][0].transcript);
       }
       setTranscript(partsRef.current.join(" "));
     };
-    rec.onerror = () => { setRecording(false); onError?.("音声認識エラー。もう一度お試しください。"); };
-    rec.onend = () => setRecording(false);
+    rec.onerror = (e) => {
+      if (e.error === "no-speech") return; // Ignore silence timeouts
+      stoppingRef.current = true;
+      setRecording(false);
+      onError?.("音声認識エラー。もう一度お試しください。");
+    };
+    rec.onend = () => {
+      // If user didn't manually stop, restart to keep listening
+      if (!stoppingRef.current && recRef.current === rec) {
+        try { rec.start(); } catch { setRecording(false); }
+      }
+    };
     recRef.current = rec;
     rec.start();
     setRecording(true);
     setTranscript("");
   }, []);
 
-  const stop = useCallback(() => { recRef.current?.stop(); setRecording(false); }, []);
+  const stop = useCallback(() => {
+    stoppingRef.current = true;
+    recRef.current?.stop();
+    setRecording(false);
+  }, []);
+
+  const getText = useCallback(() => partsRef.current.join(" "), []);
   const reset = useCallback(() => { setTranscript(""); partsRef.current = []; }, []);
 
-  return { recording, transcript, start, stop, reset };
+  return { recording, transcript, start, stop, reset, getText };
 }
 
 // ─── ScoreRing ────────────────────────────────────────────────────
@@ -174,8 +192,7 @@ function SessionSummary({ log, onClose }: { log: LogEntry[]; onClose: () => void
         <div style={{ display: "flex", justifyContent: "center", gap: 18, marginBottom: 22, padding: "16px 0", background: "#0a0a14", borderRadius: 12 }}>
           <ScoreRing score={avgKey("grammar")} label="Grammar" color="#60a5fa" />
           <ScoreRing score={avgKey("vocabulary")} label="Vocab" color="#f59e0b" />
-          <ScoreRing score={avgKey("pronunciation")} label="Pronun." color="#a78bfa" />
-          <ScoreRing score={avgKey("content")} label="Content" color="#22c55e" />
+          <ScoreRing score={avgKey("structure")} label="Structure" color="#a78bfa" />
         </div>
         <div style={{ fontSize: 24, fontWeight: 800, textAlign: "center", color: overall >= 8 ? "#22c55e" : overall >= 6 ? "#f59e0b" : "#60a5fa", marginBottom: 20, fontFamily: "monospace" }}>
           Avg {overall}/10
@@ -204,7 +221,7 @@ function PracticeView({ sentences, themes, selectedTheme, setSelectedTheme, onNa
   const [sessionLog, setSessionLog] = useState<LogEntry[]>([]);
   const [showSummary, setShowSummary] = useState(false);
   const [shadowStep, setShadowStep] = useState(false);
-  const { recording, transcript, start, stop, reset } = useSpeechRecognition();
+  const { recording, transcript, start, stop, reset, getText } = useSpeechRecognition();
 
   const activeTheme = selectedTheme || "General English";
   const themeSentences = useMemo(
@@ -232,7 +249,8 @@ function PracticeView({ sentences, themes, selectedTheme, setSelectedTheme, onNa
 
   useEffect(() => {
     runGenerate(activeTheme, themeSentences);
-  }, [selectedTheme]); // eslint-disable-line
+    // Only regenerate when theme selection changes
+  }, [selectedTheme, activeTheme, themeSentences, runGenerate]);
 
   const resetForNext = useCallback(() => {
     reset(); setFeedback(null); setShadowStep(false);
@@ -245,8 +263,8 @@ function PracticeView({ sentences, themes, selectedTheme, setSelectedTheme, onNa
     try {
       const fb = await getQuestionFeedback(currentQ.question_ja, currentQ.hint_phrases || [], spokenText, activeTheme);
       setFeedback(fb);
-      const scores = { grammar: fb.grammar.score, vocabulary: fb.vocabulary.score, pronunciation: fb.pronunciation.score, content: fb.content.score };
-      const avg = Math.round(Object.values(scores).reduce((s, v) => s + v, 0) / 4);
+      const scores = { grammar: fb.grammar.score, vocabulary: fb.vocabulary.score, structure: fb.structure.score };
+      const avg = Math.round(Object.values(scores).reduce((s, v) => s + v, 0) / 3);
       setSessionLog(prev => [...prev, { scores, avg }]);
     } catch {
       setError("フィードバック取得に失敗しました。");
@@ -254,14 +272,13 @@ function PracticeView({ sentences, themes, selectedTheme, setSelectedTheme, onNa
     setLoadingFb(false);
   }, [currentQ, activeTheme]);
 
-  const prevRecordingRef = useRef(false);
-  useEffect(() => {
-    const wasRecording = prevRecordingRef.current;
-    prevRecordingRef.current = recording;
-    if (wasRecording && !recording && transcript && !feedback && !loadingFb && !shadowStep) {
-      handleFetchFeedback(transcript);
+  const handleStopAndFeedback = useCallback(() => {
+    const text = getText();
+    stop();
+    if (text && !feedback && !loadingFb && !shadowStep) {
+      handleFetchFeedback(text);
     }
-  }, [recording, transcript, feedback, loadingFb, shadowStep, handleFetchFeedback]);
+  }, [stop, getText, feedback, loadingFb, shadowStep, handleFetchFeedback]);
 
   const handleNext = () => {
     if (qIdx === questions.length - 1) { setShowSummary(true); }
@@ -361,16 +378,23 @@ function PracticeView({ sentences, themes, selectedTheme, setSelectedTheme, onNa
 
             {!feedback && (
               <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 12, marginBottom: 20 }}>
-                <button style={S.micBtn(recording)} onClick={recording ? stop : () => start(setError)}>
+                <button style={S.micBtn(recording)} onClick={recording ? handleStopAndFeedback : () => start(setError)}>
                   {recording ? "⏹" : "🎤"}
                 </button>
                 <div style={{ fontSize: 13, color: recording ? "#ef4444" : "#444" }}>
-                  {recording ? "録音中 — 停止すると自動でフィードバック取得" : transcript ? "もう一度話す" : "英語で答えてみよう"}
+                  {recording ? "録音中 — 停止ボタンでフィードバック取得" : transcript ? "もう一度話す" : "英語で答えてみよう"}
                 </div>
                 {transcript && !recording && (
-                  <div style={{ ...S.card, background: "#0d0d20", borderColor: "#1e1e3e", fontSize: 14, color: "#b0b0d0", fontStyle: "italic", lineHeight: 1.8, width: "100%", boxSizing: "border-box" }}>
-                    &ldquo;{transcript}&rdquo;
-                  </div>
+                  <>
+                    <div style={{ ...S.card, background: "#0d0d20", borderColor: "#1e1e3e", fontSize: 14, color: "#b0b0d0", fontStyle: "italic", lineHeight: 1.8, width: "100%", boxSizing: "border-box" }}>
+                      &ldquo;{transcript}&rdquo;
+                    </div>
+                    {!loadingFb && (
+                      <button style={{ ...S.btn("primary"), fontSize: 13, padding: "10px 24px" }} onClick={() => handleFetchFeedback(transcript)}>
+                        📝 フィードバックを取得
+                      </button>
+                    )}
+                  </>
                 )}
                 {loadingFb && (
                   <div style={{ fontSize: 13, color: "#555", display: "flex", alignItems: "center", gap: 8 }}>
@@ -387,10 +411,9 @@ function PracticeView({ sentences, themes, selectedTheme, setSelectedTheme, onNa
                 <div style={{ display: "flex", justifyContent: "center", gap: 16, padding: "16px 0", background: "#0e0e1e", borderRadius: 14, border: "1px solid #1a1a2e", marginBottom: 14 }}>
                   <ScoreRing score={feedback.grammar.score} label="Grammar" color="#60a5fa" />
                   <ScoreRing score={feedback.vocabulary.score} label="Vocab" color="#f59e0b" />
-                  <ScoreRing score={feedback.pronunciation.score} label="Pronun." color="#a78bfa" />
-                  <ScoreRing score={feedback.content.score} label="Content" color="#22c55e" />
+                  <ScoreRing score={feedback.structure.score} label="Structure" color="#a78bfa" />
                 </div>
-                {([["grammar","📐 Grammar","#60a5fa"],["vocabulary","📚 Vocabulary","#f59e0b"],["pronunciation","🔊 Pronunciation","#a78bfa"],["content","💬 Content","#22c55e"]] as [keyof FeedbackResult, string, string][]).map(([key, label, color]) => (
+                {([["grammar","📐 Grammar","#60a5fa"],["vocabulary","📚 Vocabulary","#f59e0b"],["structure","🏗️ Structure","#a78bfa"]] as [keyof FeedbackResult, string, string][]).map(([key, label, color]) => (
                   <div key={key} style={{ ...S.card, borderLeft: `3px solid ${color}`, marginBottom: 8 }}>
                     <div style={{ fontSize: 10, color, marginBottom: 5, fontWeight: 700, fontFamily: "monospace" }}>{label} — {(feedback[key] as {score:number}).score}/10</div>
                     <div style={{ fontSize: 13, color: "#c0c0d8", lineHeight: 1.75 }}>{(feedback[key] as {comment:string}).comment}</div>
@@ -581,6 +604,7 @@ export default function SpeakBank() {
   );
 
   // Flashcard
+  const [fcShuffleKey, setFcShuffleKey] = useState(0);
   const allWords = useMemo(() => {
     const words = fcSentence ? fcSentence.words || [] : data.sentences.flatMap(s => (s.words || []).map(w => ({ ...w })));
     if (!fcShuffle) return words;
@@ -590,9 +614,8 @@ export default function SpeakBank() {
       [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
     }
     return shuffled;
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [fcSentence, data.sentences, fcShuffle, fcIdx === 0]);
-  const fcWord = allWords[fcIdx];
+  }, [fcSentence, data.sentences, fcShuffle, fcShuffleKey]);
+  const fcWord = allWords[fcIdx] ?? null;
 
   return (
     <div style={S.app}>
@@ -619,24 +642,28 @@ export default function SpeakBank() {
               ))}
             </div>
             <div style={{ display: "flex", gap: 8, marginBottom: 18 }}>
-              <button style={{ ...S.chip(fcShuffle), flex: 1, borderRadius: 10, padding: "9px 0", fontSize: 12 }} onClick={() => { setFcShuffle(s => !s); setFcIdx(0); }}>
+              <button style={{ ...S.chip(fcShuffle), flex: 1, borderRadius: 10, padding: "9px 0", fontSize: 12 }} onClick={() => { setFcShuffle(s => !s); setFcIdx(0); setFcShuffleKey(k => k + 1); }}>
                 🔀 シャッフル {fcShuffle ? "ON" : "OFF"}
               </button>
             </div>
-            <FlashCard word={fcWord} index={fcIdx} total={allWords.length} mode={fcMode} onNext={() => setFcIdx(i => Math.min(allWords.length - 1, i + 1))} onPrev={() => setFcIdx(i => Math.max(0, i - 1))} />
-            <div style={{ ...S.card, marginTop: 18 }}>
-              <div style={{ fontSize: 10, color: "#444", marginBottom: 10, fontFamily: "monospace", textTransform: "uppercase", letterSpacing: "0.1em" }}>Word Details</div>
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", marginBottom: 6 }}>
-                <span style={{ fontSize: 17, fontWeight: 700, color: "#f0f0f8" }}>{fcWord.word}</span>
-                <span style={{ fontSize: 11, color: "#555", fontStyle: "italic", fontFamily: "monospace" }}>{fcWord.pos}</span>
-              </div>
-              <div style={{ fontSize: 15, color: "#a0a0c0", marginBottom: 10 }}>{fcWord.japanese}</div>
-              <div style={{ fontSize: 13, color: "#666", lineHeight: 1.7, borderTop: "1px solid #1a1a2e", paddingTop: 10 }}>
-                <span style={{ color: "#444", fontFamily: "monospace", fontSize: 11, marginRight: 8 }}>EX.</span>
-                {fcWord.example}
-                <button onClick={() => speak(fcWord.example)} style={{ background: "none", border: "none", color: "#f59e0b", cursor: "pointer", marginLeft: 8, fontSize: 13 }}>🔊</button>
-              </div>
-            </div>
+            {fcWord && (
+              <>
+                <FlashCard word={fcWord} index={fcIdx} total={allWords.length} mode={fcMode} onNext={() => setFcIdx(i => Math.min(allWords.length - 1, i + 1))} onPrev={() => setFcIdx(i => Math.max(0, i - 1))} />
+                <div style={{ ...S.card, marginTop: 18 }}>
+                  <div style={{ fontSize: 10, color: "#444", marginBottom: 10, fontFamily: "monospace", textTransform: "uppercase", letterSpacing: "0.1em" }}>Word Details</div>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", marginBottom: 6 }}>
+                    <span style={{ fontSize: 17, fontWeight: 700, color: "#f0f0f8" }}>{fcWord.word}</span>
+                    <span style={{ fontSize: 11, color: "#555", fontStyle: "italic", fontFamily: "monospace" }}>{fcWord.pos}</span>
+                  </div>
+                  <div style={{ fontSize: 15, color: "#a0a0c0", marginBottom: 10 }}>{fcWord.japanese}</div>
+                  <div style={{ fontSize: 13, color: "#666", lineHeight: 1.7, borderTop: "1px solid #1a1a2e", paddingTop: 10 }}>
+                    <span style={{ color: "#444", fontFamily: "monospace", fontSize: 11, marginRight: 8 }}>EX.</span>
+                    {fcWord.example}
+                    <button onClick={() => speak(fcWord.example)} style={{ background: "none", border: "none", color: "#f59e0b", cursor: "pointer", marginLeft: 8, fontSize: 13 }}>🔊</button>
+                  </div>
+                </div>
+              </>
+            )}
           </>
         )}
       </main>
