@@ -488,10 +488,24 @@ export default function SpeakBank() {
   const [fcIdx, setFcIdx] = useState(0);
   const [fcMode, setFcMode] = useState("en→jp");
   const [fcShuffle, setFcShuffle] = useState(false);
+  const [fcShuffleKey, setFcShuffleKey] = useState(0);
   const [error, setError] = useState("");
 
   // Load from localStorage on mount
   useEffect(() => { setData(loadData()); setHydrated(true); }, []);
+
+  // Flashcard words (must be before any early return to respect Rules of Hooks)
+  const allWords = useMemo(() => {
+    const words = fcSentence ? fcSentence.words || [] : data.sentences.flatMap(s => (s.words || []).map(w => ({ ...w })));
+    if (!fcShuffle) return words;
+    const shuffled = [...words];
+    for (let i = shuffled.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
+    }
+    return shuffled;
+  }, [fcSentence, data.sentences, fcShuffle, fcShuffleKey]);
+  const fcWord = allWords[fcIdx] ?? null;
 
   const persist = (sentences: Sentence[], themes?: string[]) => {
     const updated: AppData = { sentences, themes: themes ?? data.themes };
@@ -603,20 +617,7 @@ export default function SpeakBank() {
     <PracticeView sentences={data.sentences} themes={data.themes} selectedTheme={selectedTheme} setSelectedTheme={setSelectedTheme} onNav={handleNav} />
   );
 
-  // Flashcard
-  const [fcShuffleKey, setFcShuffleKey] = useState(0);
-  const allWords = useMemo(() => {
-    const words = fcSentence ? fcSentence.words || [] : data.sentences.flatMap(s => (s.words || []).map(w => ({ ...w })));
-    if (!fcShuffle) return words;
-    const shuffled = [...words];
-    for (let i = shuffled.length - 1; i > 0; i--) {
-      const j = Math.floor(Math.random() * (i + 1));
-      [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
-    }
-    return shuffled;
-  }, [fcSentence, data.sentences, fcShuffle, fcShuffleKey]);
-  const fcWord = allWords[fcIdx] ?? null;
-
+  // Flashcard view
   return (
     <div style={S.app}>
       <AppNav current="flashcard" onNav={(v) => { handleNav(v); setFcSentence(null); setFcIdx(0); }} />
